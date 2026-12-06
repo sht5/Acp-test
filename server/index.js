@@ -97,7 +97,18 @@ export async function startServer({
     const msg = JSON.stringify({ type: "event", event, data });
     for (const ws of wss.clients) if (ws.readyState === 1) ws.send(msg);
   };
-  for (const ev of ["status", "update", "sessionMeta", "busy", "permission", "permissionResolved"]) {
+  for (const ev of [
+    "status",
+    "update",
+    "sessionMeta",
+    "busy",
+    "permission",
+    "permissionResolved",
+    "elicitation",
+    "elicitationResolved",
+    "btw",
+    "rateLimit",
+  ]) {
     bridge.on(ev, (data) => broadcast(ev, data));
   }
   bridge.on("agentLog", (text) => {
@@ -145,11 +156,25 @@ export async function startServer({
       const list = await allSessions(true);
       return cwd ? list.filter((s) => s.cwd === cwd) : list;
     },
-    "session.new": async ({ cwd }) => {
+    "session.new": async ({ cwd, like }) => {
       const abs = assertDir(cwd);
       store.touchFolder(abs);
       sessionsCache.at = 0;
-      return bridge.newSession(abs);
+      return bridge.newSession(abs, { like });
+    },
+    "session.fork": async ({ sessionId, cursorId }) => {
+      sessionsCache.at = 0;
+      return bridge.forkSession(sessionId, { cursorId });
+    },
+    "session.steer": async ({ sessionId, blocks }) => {
+      await bridge.steer(sessionId, blocks);
+      return { accepted: true };
+    },
+    "session.btw": async ({ sessionId, question }) => {
+      const btwId = crypto.randomUUID();
+      // Streams back as "btw" events; reply at once with the id.
+      bridge.sideQuestion(sessionId, question, btwId);
+      return { btwId };
     },
     "session.load": async ({ sessionId, cwd }) => bridge.loadSession(sessionId, assertDir(cwd)),
     "session.prompt": async ({ sessionId, blocks }) => {
@@ -168,6 +193,8 @@ export async function startServer({
       bridge.setConfigOption(sessionId, configId, value),
     "session.close": async ({ sessionId }) => bridge.closeSession(sessionId),
     "permission.respond": async ({ id, optionId }) => bridge.resolvePermission(id, optionId ?? null),
+    "elicitation.respond": async ({ id, action, content }) =>
+      bridge.resolveElicitation(id, action === "accept" ? { action, content: content ?? {} } : { action }),
   };
 
   wss.on("connection", (ws) => {

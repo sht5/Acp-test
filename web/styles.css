@@ -198,3 +198,86 @@ details.thought .md { border-left: 2px solid var(--line); padding-left: 12px; ma
 .browser { border: 1px solid var(--line); border-radius: 8px; max-height: 280px; }
 .browser .b-head { display: flex; gap: 8px; align-items: center; padding: 6px 8px; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--bg-2); }
 .browser .b-path { flex: 1; font-family: var(--mono); font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ------------------------------------------------- header chips & meters */
+.chip-btn { font-size: 12px; padding: 3px 9px; border-radius: 999px; background: var(--bg-3); border: 1px solid var(--line); color: var(--muted); white-space: nowrap; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; }
+.chip-btn:hover { color: var(--text); }
+.chip-btn.warn { color: var(--warn); border-color: #5a4a26; }
+.chip-btn.err { color: var(--err); border-color: #5a2626; }
+.chip-btn.loop { color: var(--accent-2); cursor: default; }
+.chip-btn.loop .icon-btn { padding: 0 2px; font-size: 11px; color: var(--err); }
+.context-meter { display: inline-flex; align-items: center; gap: 6px; }
+.context-meter .bar { width: 60px; height: 6px; border-radius: 3px; background: var(--bg-3); overflow: hidden; display: inline-block; }
+.context-meter .bar-fill { display: block; height: 100%; background: var(--ok); transition: width .3s; }
+.context-meter .bar-fill.warn { background: var(--warn); }
+.context-meter .bar-fill.err { background: var(--err); }
+
+/* --------------------------------------------------- edit-from-here, steer */
+.msg.user { position: relative; }
+.msg.user .edit-btn { position: absolute; left: 24px; top: 50%; transform: translateY(-50%); font-size: 11px; padding: 2px 8px; opacity: 0; transition: opacity .15s; }
+.msg.user:hover .edit-btn { opacity: 1; }
+.msg.user .steer-tag { font-size: 10.5px; color: var(--accent-2); margin-top: 2px; }
+
+/* ----------------------------------------------------------- compaction */
+.compaction { color: var(--muted); font-size: 12.5px; margin: 14px auto; text-align: center; border-top: 1px dashed var(--line); padding-top: 8px; }
+.compaction.err { color: var(--err); }
+.compaction summary { cursor: pointer; }
+.compaction .md { text-align: left; font-size: 12.5px; background: var(--bg-2); border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px; margin-top: 6px; }
+
+/* ------------------------------------------------------------ subagents */
+.tool.agent-tool > details { border-color: #4a3f6b; }
+.tool.agent-tool .t-title { font-family: inherit; font-weight: 600; flex: 0 1 auto; }
+.tool .t-sub { flex: 1; min-width: 0; font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tool.agent-tool .t-body { max-height: 640px; }
+.sub-prompt { color: var(--muted); white-space: pre-wrap; margin-bottom: 6px; max-height: 120px; overflow: auto; }
+.subagent-log { border-left: 2px solid #4a3f6b; padding-left: 10px; margin: 6px 0; }
+.subagent-log > * { margin: 6px 0; }
+.subagent-log .msg.user.sub { text-align: left; font-size: 12px; color: var(--muted); }
+.subagent-log .msg.user.sub .bubble { padding: 4px 8px; }
+.sub-result-head { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin-top: 8px; }
+
+/* -------------------------------------------------------- MCP /mcp output */
+.mcp-actions { border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-2); padding: 6px 10px; margin-top: 8px; }
+.mcp-row { display: flex; align-items: center; gap: 8px; padding: 3px 0; font-size: 12.5px; }
+.mcp-row .mcp-group { color: var(--muted); font-size: 11px; flex: 1; }
+.mcp-btns { display: flex; gap: 4px; }
+.mcp-btns button, .mcp-foot button { font-size: 11.5px; padding: 2px 8px; }
+.mcp-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+.mcp-dot.connected { background: var(--ok); }
+.mcp-dot.failed { background: var(--err); }
+.mcp-dot.needs-authentication, .mcp-dot.connecting { background: var(--warn); }
+.mcp-foot { display: flex; gap: 6px; justify-content: flex-end; margin-top: 4px; }
+
+/* ------------------------------------------------- AskUserQuestion forms */
+.permission.elicit { border-color: #6b8af0; background: #1e2230; }
+.permission.elicit.resolved { border-color: var(--line); background: var(--bg-2); }
+.elicit-form { display: flex; flex-direction: column; gap: 12px; }
+.e-field { display: flex; flex-direction: column; gap: 4px; }
+.e-field.custom { flex-direction: row; align-items: center; gap: 8px; margin-top: -6px; }
+.e-field.custom input { flex: 1; font-size: 13px; padding: 5px 8px; }
+.e-title { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: #9fb2f5; }
+.e-q { font-weight: 600; }
+.e-other { font-size: 12px; color: var(--muted); }
+.e-options { display: flex; flex-direction: column; gap: 4px; }
+.e-opt { display: flex; gap: 8px; align-items: flex-start; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
+.e-opt:hover { border-color: #6b8af0; }
+.e-opt:has(input:checked) { border-color: #6b8af0; background: #262c42; }
+.e-opt input { margin-top: 3px; }
+.e-opt-text { display: flex; flex-direction: column; }
+.e-opt-text span { font-size: 12px; color: var(--muted); }
+.e-preview { font-family: var(--mono); font-size: 12px; background: #0f0f12; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; white-space: pre-wrap; margin: 4px 0 0; max-height: 240px; overflow: auto; }
+.e-err { color: var(--err); font-size: 12px; }
+
+/* --------------------------------------------------------- queue, /btw */
+.queue { border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-2); padding: 6px 8px; margin-bottom: 6px; }
+.queue .q-head { font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+.queue .q-item { display: flex; align-items: center; gap: 6px; padding: 3px 0; font-size: 13px; }
+.queue .q-text { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.queue button { font-size: 11.5px; padding: 2px 8px; }
+.follow-up { display: inline-flex; align-items: center; gap: 4px; }
+.follow-up select { font-size: 11px; padding: 1px 4px; }
+.btw-stack { position: absolute; bottom: calc(100% + 6px); right: 20px; left: auto !important; width: min(420px, 80%); display: flex; flex-direction: column; gap: 8px; z-index: 4; max-width: none !important; }
+.btw-card { background: var(--bg-2); border: 1px solid #6b8af0; border-radius: var(--radius); padding: 8px 12px; box-shadow: 0 8px 24px rgba(0,0,0,.45); max-height: 280px; overflow: auto; font-size: 13px; }
+.btw-card.err { border-color: var(--err); }
+.btw-head { display: flex; align-items: flex-start; gap: 8px; }
+.btw-q { flex: 1; font-weight: 600; color: #9fb2f5; }

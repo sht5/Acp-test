@@ -50,7 +50,17 @@
           <div class="controls">
             <select id="mode-select" title="Permission mode"></select>
             <span id="config-selects"></span>
-            <span id="usage" class="usage"></span>
+            <button id="mcp-btn" class="chip-btn" title="MCP servers: status, reconnect, enable, disable (/mcp)">MCP</button>
+            <span id="loop-chip" class="chip-btn loop hidden">
+              <span id="loop-text"></span>
+              <button id="loop-stop" class="icon-btn" title="Stop the loop">■</button>
+            </span>
+            <button id="limits" class="chip-btn hidden"></button>
+            <span id="context-meter" class="context-meter hidden">
+              <span class="bar"><span id="context-bar" class="bar-fill"></span></span>
+              <span id="context-pct" class="usage"></span>
+              <button id="compact-btn" class="chip-btn" title="Summarize the conversation to free context (/compact)">Compact</button>
+            </span>
           </div>
         </header>
 
@@ -68,13 +78,15 @@
         <section id="transcript" class="transcript hidden"></section>
 
         <footer id="composer" class="composer hidden">
+          <div id="btw-stack" class="btw-stack"></div>
           <div id="popup" class="popup hidden"></div>
+          <div id="queue" class="queue hidden"></div>
           <div id="attachments" class="attachments"></div>
           <div class="composer-box">
             <textarea
               id="input"
               rows="1"
-              placeholder="Message Claude…  ( / for commands & skills, @ for files, paste images )"
+              placeholder="Message Claude…  ( / for commands, @ for files, paste images )"
             ></textarea>
             <div class="composer-actions">
               <button id="stop" class="danger hidden" title="Stop (Esc)">■ Stop</button>
@@ -83,6 +95,13 @@
           </div>
           <div class="hint">
             <span>Enter to send · Shift+Enter for newline · Esc to stop</span>
+            <label class="follow-up" title="What happens to a message you send while Claude is working">
+              While working:
+              <select id="follow-up">
+                <option value="queue">Queue messages</option>
+                <option value="steer">Steer into the turn</option>
+              </select>
+            </label>
             <span id="busy-indicator" class="busy hidden"><span class="spinner"></span> Claude is working…</span>
           </div>
         </footer>

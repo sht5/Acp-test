@@ -28,7 +28,22 @@ const state = {
   agentReady: false,
   attachments: [], // {mimeType, data, url}
   mentions: new Set(), // relative paths mentioned via @
+  rateLimits: {}, // plan usage limits, by window (five_hour, seven_day, ...)
+  canSteer: false,
+  canFork: false,
+  // While Claude works, a new message is queued or steered into the turn.
+  followUp: localStorage.getItem("followUp") === "steer" ? "steer" : "queue",
 };
+
+/** Per-session client state built from a server snapshot. */
+const openState = (snap) => ({
+  meta: snap,
+  transcript: snap.transcript ?? [],
+  permissions: snap.permissions ?? [],
+  elicitations: snap.elicitations ?? [],
+  queue: [], // prompts waiting for the turn to end
+  loop: null, // an active /loop, from ScheduleWakeup / CronCreate tool calls
+});
 
 // --------------------------------------------------------------- transport
 let ws;
@@ -58,7 +73,7 @@ function connect() {
   ws.onclose = () => {
     for (const p of pending.values()) p.reject(new Error("Disconnected"));
     pending.clear();
-    setStatus(false);
+    setStatus({ ready: false });
     showBanner("Disconnected from the local server. Reconnecting…", true);
     setTimeout(connect, 1500);
   };
@@ -75,7 +90,7 @@ function rpc(method, params) {
 
 async function onHello(hello, isReconnect) {
   state.home = hello.home;
-  setStatus(hello.status.ready, hello.status.agentInfo);
+  setStatus(hello.status);
   // Rebuild knowledge of which sessions the agent still has open.
   const stillOpen = new Set(hello.openSessions.map((s) => s.sessionId));
   for (const id of [...state.open.keys()]) if (!stillOpen.has(id)) state.open.delete(id);
@@ -95,7 +110,7 @@ async function onHello(hello, isReconnect) {
 function onEvent(event, data) {
   switch (event) {
     case "status":
-      setStatus(data.ready, data.agentInfo);
+      setStatus(data);
       if (!data.ready) {
         state.open.clear();
         showBanner("Claude Code agent restarted. Re-opening the session…", false);
@@ -127,8 +142,30 @@ function onEvent(event, data) {
       if (s) s.meta.busy = data.busy;
       if (data.sessionId === state.active) renderBusy();
       renderSessionList();
+      if (!data.busy) drainQueue(data.sessionId);
       break;
     }
+    case "elicitation": {
+      const s = state.open.get(data.sessionId);
+      if (s) s.elicitations.push(data);
+      if (data.sessionId === state.active) renderElicitation(data);
+      notify("Claude has a question", data.message ?? "");
+      break;
+    }
+    case "elicitationResolved": {
+      const s = state.open.get(data.sessionId);
+      if (s) s.elicitations = s.elicitations.filter((e) => e.id !== data.id);
+      const card = document.querySelector(`[data-elicit="${data.id}"]`);
+      if (card) resolveElicitationCard(card, data);
+      break;
+    }
+    case "btw":
+      onBtw(data);
+      break;
+    case "rateLimit":
+      state.rateLimits = data;
+      renderLimits();
+      break;
     case "turnEnd":
       if (data.sessionId === state.active) {
         if (data.error) appendNote(`Error: ${data.error}`, true);
@@ -161,8 +198,18 @@ function onEvent(event, data) {
 }
 
 // ------------------------------------------------------------------ status
-function setStatus(ready, info) {
+function setStatus(status) {
+  const { ready, agentInfo: info } = status;
   state.agentReady = ready;
+  if (ready) {
+    state.canSteer = Boolean(status.canSteer);
+    state.canFork = Boolean(status.canFork);
+    $("#follow-up").querySelector('option[value="steer"]').disabled = !state.canSteer;
+  }
+  if (status.rateLimits) {
+    state.rateLimits = status.rateLimits;
+    renderLimits();
+  }
   const dot = $("#agent-status");
   dot.className = "status-dot " + (ready ? "ok" : "");
   dot.title = ready ? `${info?.title ?? "Agent"} ${info?.version ?? ""} — ready` : "Starting agent…";
@@ -376,7 +423,7 @@ async function newSession() {
   btn.textContent = "Starting…";
   try {
     const snap = await rpc("session.new", { cwd: state.folder });
-    state.open.set(snap.sessionId, { meta: snap, transcript: snap.transcript ?? [], permissions: [] });
+    state.open.set(snap.sessionId, openState(snap));
     activate(snap.sessionId);
     renderSessionList();
   } catch (err) {
@@ -397,7 +444,7 @@ async function openSession(sessionId, cwd) {
     try {
       const snap = await rpc("session.load", { sessionId, cwd });
       snap.title ||= state.storedSessions.find((x) => x.sessionId === sessionId)?.title ?? null;
-      state.open.set(sessionId, { meta: snap, transcript: snap.transcript ?? [], permissions: snap.permissions ?? [] });
+      state.open.set(sessionId, openState(snap));
     } catch (err) {
       $("#transcript").textContent = "";
       appendNote(`Could not load session: ${err.message}`, true);
@@ -414,6 +461,7 @@ function activate(sessionId) {
   renderHeader();
   renderTranscript();
   renderBusy();
+  renderQueue();
   renderSessionList();
   $("#input").focus();
 }
@@ -447,7 +495,7 @@ function renderHeader() {
   box.textContent = "";
   for (const opt of m.configOptions ?? []) {
     if (opt.type !== "select" || !opt.options?.length) continue;
-    const flat = opt.options.flatMap((o) => (o.options ? o.options : [o])); // grouped options
+    const flat = flatOptions(opt);
     const sel = el("select", { title: opt.description ?? opt.name, "data-config": opt.id });
     for (const o of flat) {
       sel.append(el("option", { value: o.value, title: o.description ?? "", selected: o.value === opt.currentValue }, `${opt.name}: ${o.name}`));
@@ -457,42 +505,152 @@ function renderHeader() {
     box.append(sel);
   }
 
-  const u = m.usage;
-  $("#usage").textContent = u
-    ? `${Math.round((u.used / u.size) * 100)}% context${u.cost ? ` · $${u.cost.amount.toFixed(2)}` : ""}`
-    : "";
-  $("#usage").title = u ? `${u.used.toLocaleString()} / ${u.size.toLocaleString()} tokens` : "";
+  renderContextMeter();
+  renderLimits();
+  renderLoop();
 }
+
+/** Select options can be grouped; flatten them. */
+const flatOptions = (opt) => (opt.options ?? []).flatMap((o) => (o.options ? o.options : [o]));
+const modelOption = (m) => (m?.configOptions ?? []).find((o) => o.category === "model" || o.id === "model");
 
 $("#mode-select").onchange = (e) =>
   rpc("session.setMode", { sessionId: state.active, modeId: e.target.value }).catch((err) => appendNote(err.message, true));
+
+/** Context window bar, with a Compact button (/compact). */
+function renderContextMeter() {
+  const u = state.open.get(state.active)?.meta.usage;
+  const box = $("#context-meter");
+  box.classList.toggle("hidden", !u?.size);
+  if (!u?.size) return;
+  const pct = Math.min(100, Math.round((u.used / u.size) * 100));
+  const bar = $("#context-bar");
+  bar.style.width = pct + "%";
+  bar.className = "bar-fill" + (pct >= 85 ? " err" : pct >= 65 ? " warn" : "");
+  $("#context-pct").textContent = `${pct}% context${u.cost ? ` · $${u.cost.amount.toFixed(2)}` : ""}`;
+  box.title = `${u.used.toLocaleString()} / ${u.size.toLocaleString()} tokens in the context window`;
+}
+
+// Plan usage limits (Claude Code reports them with each usage update).
+const LIMIT_LABEL = {
+  five_hour: "5h",
+  seven_day: "week",
+  seven_day_opus: "week (Opus)",
+  seven_day_sonnet: "week (Sonnet)",
+  seven_day_overage_included: "week",
+  overage: "extra usage",
+};
+const pctOf = (v) => (typeof v !== "number" ? null : Math.round(v <= 1.5 ? v * 100 : v));
+const msOf = (t) => (typeof t !== "number" ? null : t < 1e12 ? t * 1000 : t);
+function resetText(t) {
+  const ms = msOf(t);
+  if (!ms) return "";
+  const d = new Date(ms);
+  const sameDay = d.toDateString() === new Date().toDateString();
+  return sameDay ? d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : d.toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" });
+}
+function renderLimits() {
+  const chip = $("#limits");
+  const entries = Object.entries(state.rateLimits ?? {});
+  chip.classList.toggle("hidden", !entries.length || !state.active);
+  if (!entries.length) return;
+  // Show the window that is closest to its limit.
+  const worst = entries
+    .map(([type, info]) => ({ type, info, pct: pctOf(info.utilization) }))
+    .sort((a, b) => (b.info.status === "rejected") - (a.info.status === "rejected") || (b.pct ?? -1) - (a.pct ?? -1))[0];
+  const label = LIMIT_LABEL[worst.type] ?? worst.type.replace(/_/g, " ");
+  chip.textContent =
+    worst.info.status === "rejected"
+      ? `⛔ ${label} limit reached${worst.info.resetsAt ? ` · resets ${resetText(worst.info.resetsAt)}` : ""}`
+      : `${label} limit ${worst.pct != null ? worst.pct + "%" : "OK"}`;
+  chip.className = "chip-btn" + (worst.info.status === "rejected" ? " err" : worst.info.status === "allowed_warning" || (worst.pct ?? 0) >= 80 ? " warn" : "");
+  chip.title =
+    entries
+      .map(([type, i]) => `${LIMIT_LABEL[type] ?? type}: ${pctOf(i.utilization) ?? "?"}% used${i.resetsAt ? `, resets ${resetText(i.resetsAt)}` : ""} (${i.status})`)
+      .join("\n") + "\n\nClick for /usage";
+}
+
+// /loop: Claude schedules its own wakeups (ScheduleWakeup) or a recurring
+// task (CronCreate). Show that a loop is active, and offer to stop it.
+function renderLoop() {
+  const s = state.open.get(state.active);
+  const chip = $("#loop-chip");
+  const loop = s?.loop;
+  chip.classList.toggle("hidden", !loop);
+  if (!loop) return;
+  const next = loop.next && loop.next > Date.now() ? ` · next ${resetText(loop.next)}` : "";
+  $("#loop-text").textContent = loop.kind === "cron" ? `🔁 Loop ${loop.schedule ?? ""}` : `🔁 Loop active${next}`;
+  chip.title = (loop.reason ? loop.reason + "\n\n" : "") + "Wakeups only fire while this app (and its agent) is running.";
+}
+setInterval(() => state.active && renderLoop(), 30000);
+
+function trackLoop(s, call, live) {
+  const tool = call._meta?.claudeCode?.toolName;
+  const input = call.rawInput ?? {};
+  if (tool === "ScheduleWakeup") {
+    if (input.stop) s.loop = null;
+    else if (input.delaySeconds) {
+      s.loop = { kind: "wakeup", next: live ? Date.now() + input.delaySeconds * 1000 : null, reason: input.reason };
+    }
+  } else if (tool === "CronCreate" && input.cron) {
+    s.loop = { kind: "cron", schedule: input.cron, reason: input.prompt };
+  } else if (tool === "CronDelete") {
+    s.loop = null;
+  } else return;
+  if (s === state.open.get(state.active)) renderLoop();
+}
+
+function stopLoop() {
+  const s = state.open.get(state.active);
+  if (!s) return;
+  s.loop = null;
+  renderLoop();
+  submit(
+    [{ type: "text", text: "Stop the active /loop now: cancel any scheduled wakeup or recurring task you created for it, and don't schedule more." }],
+    { forceQueue: false },
+  );
+}
 
 function renderBusy() {
   const busy = Boolean(state.open.get(state.active)?.meta.busy);
   $("#busy-indicator").classList.toggle("hidden", !busy);
   $("#stop").classList.toggle("hidden", !busy);
+  $("#input").placeholder = busy
+    ? state.followUp === "steer" && state.canSteer
+      ? "Claude is working — your message joins the current turn (steer)…"
+      : "Claude is working — your message waits in the queue…"
+    : "Message Claude…  ( / for commands, @ for files, paste images )";
 }
 
 // -------------------------------------------------------------- transcript
-// Consecutive chunks of the same kind (and messageId) merge into one block.
-let cursor = null; // { kind, messageId, node, text }
-const toolNodes = new Map(); // toolCallId -> { node, call }
+// Updates render into a "context": the main transcript, or the log of a
+// subagent (updates whose _meta.claudeCode.parentToolUseId names the Agent
+// tool call that launched it). Consecutive chunks of the same kind (and
+// messageId) merge into one block.
+const main = { root: null, cursor: null, sub: false };
+const toolNodes = new Map(); // toolCallId -> { node, call, sub? }
+const compactions = new Map(); // compactionId -> note node
 let planNode = null;
 
 function renderTranscript() {
   const t = $("#transcript");
   t.textContent = "";
-  cursor = null;
+  main.root = t;
+  main.cursor = null;
   toolNodes.clear();
+  compactions.clear();
   planNode = null;
   const s = state.open.get(state.active);
   if (!s) return;
+  s.loop = null;
   for (const u of s.transcript) renderUpdate(u, false);
   for (const p of s.permissions) renderPermission(p);
+  for (const e of s.elicitations ?? []) renderElicitation(e);
   if (!s.transcript.length) {
     appendNote("New session — say hi, or type / to see commands and skills.");
-    $("#transcript").lastChild.id = "fresh-hint";
+    t.lastChild.id = "fresh-hint";
   }
+  renderLoop();
   scrollToBottom(true);
 }
 
@@ -505,46 +663,62 @@ function scrollToBottom(force) {
   if (force || nearBottom()) t.scrollTop = t.scrollHeight;
 }
 
+function ctxFor(u) {
+  const parent = u._meta?.claudeCode?.parentToolUseId;
+  const entry = parent && toolNodes.get(parent);
+  if (!entry) return main;
+  if (!entry.sub) {
+    entry.sub = { root: el("div", { class: "subagent-log" }), cursor: null, sub: true, steps: 0, last: "" };
+    drawTool(entry);
+  }
+  return entry.sub;
+}
+
 function renderUpdate(u, live) {
   const stick = nearBottom();
   $("#fresh-hint")?.remove();
+  const ctx = ctxFor(u);
   switch (u.sessionUpdate) {
     case "user_message_chunk":
-      appendUserContent(u);
+      appendUserContent(u, ctx);
       break;
     case "agent_message_chunk":
-      appendText("agent", u);
+      appendText("agent", u, ctx);
       break;
     case "agent_thought_chunk":
-      appendText("thought", u);
+      appendText("thought", u, ctx);
       break;
     case "tool_call":
     case "tool_call_update":
-      upsertTool(u);
+      upsertTool(u, ctx, live);
       break;
     case "plan":
-      renderPlan(u.entries ?? []);
+      if (ctx === main) renderPlan(u.entries ?? []);
       break;
     case "plan_removed":
       planNode?.remove();
       planNode = null;
       break;
     case "notice":
-      appendNote(noticeText(u));
+      appendNote(noticeText(u), u.severity === "error" || u.severity === "warning");
+      break;
+    case "cursor_update":
+      attachCursor(u);
       break;
     case "compaction_update":
-      if (u.status === "completed" || u.state === "completed") appendNote("Conversation compacted");
-      else if (u.status === "started" || u.state === "started") appendNote("Compacting conversation…");
+      renderCompaction(u);
       break;
     default:
-      // subagent_update, session_message, etc. are not rendered in this POC.
+      // async task / state updates etc. are not rendered in this POC.
       break;
   }
+  if (ctx.sub) noteSubStep(u, ctx);
   if (live && stick) scrollToBottom(true);
 }
 
 function noticeText(u) {
-  return u.message ?? u.text ?? u.content?.text ?? u.title ?? "Notice";
+  const head = u.title ?? u.message ?? u.text ?? u.content?.text ?? "Notice";
+  return u.description ? `${head} — ${u.description}` : head;
 }
 
 function contentToText(c) {
@@ -555,23 +729,96 @@ function contentToText(c) {
   return "";
 }
 
-function appendUserContent(u) {
+function appendUserContent(u, ctx) {
   const c = u.content;
   let bubble;
-  if (cursor?.kind === "user" && (!u.messageId || u.messageId === cursor.messageId)) {
-    bubble = cursor.node.querySelector(".bubble");
+  const cur = ctx.cursor;
+  if (cur?.kind === "user" && (!u.messageId || u.messageId === cur.messageId) && Boolean(u._steered) === Boolean(cur.steered)) {
+    bubble = cur.node.querySelector(".bubble");
   } else {
-    const wrap = el("div", { class: "msg user" }, (bubble = el("div", { class: "bubble" })));
-    $("#transcript").append(wrap);
-    cursor = { kind: "user", messageId: u.messageId, node: wrap };
+    const wrap = el("div", { class: "msg user" + (ctx.sub ? " sub" : ""), "data-mid": u.messageId ?? null }, (bubble = el("div", { class: "bubble" })));
+    if (u._steered) wrap.append(el("div", { class: "steer-tag", text: "steered into the running turn" }));
+    if (!ctx.sub) {
+      wrap.append(el("button", { class: "edit-btn hidden", title: "Edit from here: fork the session before this message and put it back in the composer", onclick: () => editFrom(wrap) }, "✎ Edit"));
+      wrap.dataset.first = String(!main.root.querySelector(".msg.user:not(.sub)"));
+      if (wrap.dataset.first === "true") wrap.querySelector(".edit-btn").classList.remove("hidden");
+    }
+    ctx.root.append(wrap);
+    ctx.cursor = { kind: "user", messageId: u.messageId, node: wrap, steered: u._steered };
   }
+  const wrap = bubble.parentElement;
   if (c.type === "image") {
     bubble.append(el("img", { src: `data:${c.mimeType};base64,${c.data}` }));
   } else if (c.type === "resource_link" || c.type === "resource") {
     bubble.append(el("span", { class: "chip", text: contentToText(c) }));
   } else if (c.type === "text") {
     // Replayed history inlines @-mentions as markdown file links.
-    bubble.append(document.createTextNode(c.text.replace(/\[(@[^\]]+)\]\(file:\/\/[^)]+\)/g, " $1")));
+    const text = c.text.replace(/\[(@[^\]]+)\]\(file:\/\/[^)]+\)/g, "$1");
+    bubble.append(document.createTextNode(text));
+    wrap.dataset.text = (wrap.dataset.text ?? "") + text;
+  }
+}
+
+/**
+ * The agent announces a cursor (a fork point) before each user message it
+ * can fork at: in a replay right after that message, live when the prompt is
+ * taken in. Attach it to that message's bubble to enable "Edit from here".
+ */
+function attachCursor(u) {
+  if (!u.capabilities?.fork || !u.cursorId?.startsWith("before:")) return;
+  const mid = u.anchor?.type === "user_message" && u.anchor.position === "before" ? u.anchor.messageId : null;
+  const bubbles = [...main.root.querySelectorAll(".msg.user:not(.sub)")];
+  const target =
+    (mid && bubbles.find((b) => b.dataset.mid === mid)) || [...bubbles].reverse().find((b) => !b.dataset.cursor && b.dataset.first !== "true");
+  if (!target) return;
+  target.dataset.cursor = u.cursorId;
+  target.querySelector(".edit-btn")?.classList.remove("hidden");
+}
+
+/** Edit from here: a fork that ends before this message (the original stays as it is). */
+async function editFrom(wrap) {
+  const s = state.open.get(state.active);
+  if (!s) return;
+  const text = wrap.dataset.text ?? "";
+  const btn = wrap.querySelector(".edit-btn");
+  btn.disabled = true;
+  btn.textContent = "Forking…";
+  try {
+    const snap = wrap.dataset.cursor
+      ? await rpc("session.fork", { sessionId: state.active, cursorId: wrap.dataset.cursor })
+      : await rpc("session.new", { cwd: s.meta.cwd, like: state.active });
+    snap.title ||= s.meta.title ? `${s.meta.title} (edit)` : null;
+    state.open.set(snap.sessionId, openState(snap));
+    activate(snap.sessionId);
+    appendNote(`Forked from “${s.meta.title || "session"}” before this message. The original session is unchanged.`);
+    input.value = text;
+    autosize();
+    refreshSessions();
+  } catch (err) {
+    appendNote(`Could not fork: ${err.message}`, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "✎ Edit";
+  }
+}
+
+function renderCompaction(u) {
+  const id = u.compactionId ?? "c";
+  const status = u.status ?? u.state;
+  const node = compactions.get(id) ?? el("div", { class: "compaction" });
+  if (!node.isConnected) main.root.append(node);
+  compactions.set(id, node);
+  main.cursor = null;
+  const summary = (u.summary ?? []).map(contentToText).join("");
+  const label =
+    status === "completed" ? "Conversation compacted" : status === "failed" ? `Compaction failed${u.error ? `: ${u.error}` : ""}` : status === "cancelled" ? "Compaction cancelled" : "Compacting conversation…";
+  node.className = "compaction" + (status === "failed" ? " err" : "");
+  if (summary) {
+    const md = el("div", { class: "md" });
+    renderMarkdown(md, summary);
+    node.replaceChildren(el("details", {}, el("summary", { text: `✂ ${label} — show summary` }), md));
+  } else {
+    node.replaceChildren(el("span", { text: `✂ ${label}` }));
   }
 }
 
@@ -590,17 +837,21 @@ function scheduleMarkdown(c) {
   mdFrame = requestAnimationFrame(() => {
     mdFrame = 0;
     const stick = nearBottom();
-    for (const x of mdQueue) renderMarkdown(x.md, x.text);
+    for (const x of mdQueue) {
+      renderMarkdown(x.md, x.text);
+      if (x.kind === "agent") decorateMcp(x);
+    }
     mdQueue.clear();
     if (stick) scrollToBottom(true);
   });
 }
 
-function appendText(kind, u) {
+function appendText(kind, u, ctx) {
   const text = contentToText(u.content);
   if (!text) return;
-  if (cursor?.kind === kind && (!u.messageId || !cursor.messageId || u.messageId === cursor.messageId)) {
-    cursor.text += text;
+  const cur = ctx.cursor;
+  if (cur?.kind === kind && (!u.messageId || !cur.messageId || u.messageId === cur.messageId)) {
+    cur.text += text;
   } else {
     const md = el("div", { class: "md" });
     let node;
@@ -609,39 +860,117 @@ function appendText(kind, u) {
     } else {
       node = el("div", { class: "msg agent" }, md);
     }
-    $("#transcript").append(node);
-    cursor = { kind, messageId: u.messageId, node, md, text };
+    ctx.root.append(node);
+    ctx.cursor = { kind, messageId: u.messageId, node, md, text };
   }
-  scheduleMarkdown(cursor);
+  scheduleMarkdown(ctx.cursor);
+}
+
+// /mcp: Claude Code's adapter answers with a status list. Parse it and add
+// buttons that run `/mcp reconnect|enable|disable <server>`.
+function parseMcpStatus(text) {
+  if (!text.includes("**MCP servers:**")) return null;
+  const servers = [];
+  let group = null;
+  for (const line of text.split("\n")) {
+    const head = line.match(/^\*\*([^*]+)\*\*\s*$/);
+    if (head) {
+      group = head[1].toLowerCase();
+      continue;
+    }
+    const item = line.match(/^- `([^`]+)`/);
+    if (item && group) servers.push({ name: item[1], group });
+    const dis = line.match(/^\*\*Disabled:\*\*\s*(.*)$/);
+    if (dis) for (const m of dis[1].matchAll(/`([^`]+)`/g)) servers.push({ name: m[1], group: "disabled" });
+  }
+  return servers;
+}
+function decorateMcp(x) {
+  const servers = parseMcpStatus(x.text);
+  x.node.querySelector(".mcp-actions")?.remove();
+  if (!servers?.length) return;
+  const run = (cmd) => submit([{ type: "text", text: cmd }]);
+  const rows = servers.map((sv) =>
+    el(
+      "div",
+      { class: "mcp-row" },
+      el("span", { class: `mcp-dot ${sv.group.replace(/\s+/g, "-")}` }),
+      el("code", { text: sv.name }),
+      el("span", { class: "mcp-group", text: sv.group }),
+      el(
+        "span",
+        { class: "mcp-btns" },
+        sv.group === "disabled"
+          ? el("button", { onclick: () => run(`/mcp enable ${sv.name}`) }, "Enable")
+          : [
+              sv.group !== "connected" ? el("button", { onclick: () => run(`/mcp reconnect ${sv.name}`) }, "Reconnect") : null,
+              el("button", { onclick: () => run(`/mcp disable ${sv.name}`) }, "Disable"),
+            ],
+      ),
+    ),
+  );
+  x.node.append(
+    el(
+      "div",
+      { class: "mcp-actions" },
+      rows,
+      el("div", { class: "mcp-foot" }, el("button", { onclick: () => run("/mcp reconnect") }, "Reconnect all failing"), el("button", { onclick: () => run("/mcp") }, "Refresh")),
+    ),
+  );
 }
 
 const KIND_ICON = {
   read: "📖", edit: "✏️", delete: "🗑", move: "↔️", search: "🔍", execute: "⌘",
   think: "💭", fetch: "🌐", switch_mode: "🔀", other: "🔧",
 };
+const isAgentTool = (call) => ["Agent", "Task"].includes(call._meta?.claudeCode?.toolName);
 
-function upsertTool(u) {
+function upsertTool(u, ctx, live) {
   let entry = toolNodes.get(u.toolCallId);
   if (!entry) {
     const node = el("div", { class: "tool" });
-    $("#transcript").append(node);
+    ctx.root.append(node);
     entry = { node, call: {} };
     toolNodes.set(u.toolCallId, entry);
-    cursor = null;
+    ctx.cursor = null;
   }
   // tool_call_update only carries the fields that changed.
   for (const [k, v] of Object.entries(u)) if (v !== undefined && v !== null) entry.call[k] = v;
   drawTool(entry);
+  if (ctx === main && u.sessionUpdate === "tool_call") {
+    const s = state.open.get(state.active);
+    if (s) trackLoop(s, entry.call, live);
+  }
 }
 
-function drawTool({ node, call }) {
+function noteSubStep(u, ctx) {
+  // Keep the subagent card's summary line current: step count + latest step.
+  const parent = toolNodes.get(u._meta.claudeCode.parentToolUseId);
+  if (!parent) return;
+  if (u.sessionUpdate === "tool_call") {
+    ctx.steps++;
+    ctx.last = u.title ?? "";
+  } else if (u.sessionUpdate === "agent_message_chunk") ctx.last = "writing…";
+  else return;
+  const meta = parent.node.querySelector(".t-sub");
+  if (meta) meta.textContent = `${ctx.steps} step${ctx.steps === 1 ? "" : "s"}${ctx.last ? " · " + ctx.last : ""}`;
+}
+
+function drawTool(entry) {
+  const { node, call } = entry;
   const wasOpen = node.querySelector("details")?.open ?? false;
   const status = call.status ?? "pending";
+  const agent = isAgentTool(call);
   const body = el("div", { class: "t-body" });
   if (call.locations?.length) {
     body.append(el("div", { class: "t-loc", text: call.locations.map((l) => short(l.path) + (l.line ? `:${l.line}` : "")).join("  ") }));
   }
   let hasContent = false;
+  if (agent && call.rawInput?.prompt) {
+    body.append(el("div", { class: "sub-prompt" }, el("b", { text: "Task: " }), call.rawInput.prompt.slice(0, 2000)));
+    hasContent = true;
+  }
+  if (entry.sub) body.append(entry.sub.root); // subagent's own transcript
   for (const c of call.content ?? []) {
     if (c.type === "diff") {
       body.append(renderDiff(c));
@@ -649,7 +978,11 @@ function drawTool({ node, call }) {
     } else if (c.type === "content") {
       const t = contentToText(c.content);
       if (t) {
-        body.append(el("pre", { text: t.length > 20000 ? t.slice(0, 20000) + "\n… (truncated)" : t }));
+        if (agent) {
+          const md = el("div", { class: "md sub-result" });
+          renderMarkdown(md, t.length > 20000 ? t.slice(0, 20000) + "\n… (truncated)" : t);
+          body.append(el("div", { class: "sub-result-head", text: "Result" }), md);
+        } else body.append(el("pre", { text: t.length > 20000 ? t.slice(0, 20000) + "\n… (truncated)" : t }));
         hasContent = true;
       }
     } else if (c.type === "terminal") {
@@ -659,18 +992,25 @@ function drawTool({ node, call }) {
   if (!hasContent && call.rawInput && Object.keys(call.rawInput).length) {
     body.append(el("pre", { text: JSON.stringify(call.rawInput, null, 2) }));
   }
+  const title = agent
+    ? `${call.rawInput?.subagent_type ?? "Subagent"}: ${call.rawInput?.description ?? call.title ?? ""}`
+    : call.title ?? call.kind ?? "Tool";
+  const done = ["completed", "failed"].includes(status);
+  const steps = entry.sub ? `${entry.sub.steps} step${entry.sub.steps === 1 ? "" : "s"}${entry.sub.last && !done ? " · " + entry.sub.last : ""}` : "";
   const details = el(
     "details",
     { open: wasOpen },
     el(
       "summary",
       {},
-      el("span", { class: "t-icon", text: KIND_ICON[call.kind] ?? KIND_ICON.other }),
-      el("span", { class: "t-title", text: call.title ?? call.kind ?? "Tool" }),
+      el("span", { class: "t-icon", text: agent ? "🤖" : KIND_ICON[call.kind] ?? KIND_ICON.other }),
+      el("span", { class: "t-title", text: title }),
+      agent ? el("span", { class: "t-sub", text: steps }) : null,
       el("span", { class: `t-status ${status}`, text: status.replace("_", " ") }),
     ),
     body,
   );
+  node.className = "tool" + (agent ? " agent-tool" : "");
   node.replaceChildren(details);
 }
 
@@ -723,14 +1063,14 @@ function renderPlan(entries) {
     el("ul", {}, entries.map((e) => el("li", { class: e.status }, `${icon[e.status] ?? "☐"} ${e.content}`))),
   );
   if (planNode) planNode.replaceWith(node);
-  else $("#transcript").append(node);
+  else main.root.append(node);
   planNode = node;
-  cursor = null;
+  main.cursor = null;
 }
 
 function appendNote(text, isErr) {
   $("#transcript").append(el("div", { class: "note" + (isErr ? " err" : ""), text }));
-  cursor = null;
+  main.cursor = null;
   scrollToBottom(true);
 }
 
@@ -760,7 +1100,7 @@ function renderPermission(p) {
     ),
   );
   $("#transcript").append(card);
-  cursor = null;
+  main.cursor = null;
   scrollToBottom(true);
 }
 
@@ -768,6 +1108,110 @@ function resolveCard(card, optionId) {
   card.classList.add("resolved");
   const label = optionId ? card.querySelector(`[data-option="${CSS.escape(optionId)}"]`)?.textContent ?? optionId : null;
   card.querySelector(".p-actions")?.replaceWith(el("div", { class: "note", text: label ? `You chose: ${label}` : "Cancelled" }));
+}
+
+// ------------------------------------------------------------- elicitation
+// AskUserQuestion (and MCP servers' forms) arrive as elicitation/create with
+// a flat JSON schema: single-choice fields (oneOf), multi-choice (array of
+// anyOf), and free-text "Other" fields (question_<n>_custom).
+const PREVIEW_KEY = "_claude/askUserQuestionOption";
+
+function renderElicitation(e) {
+  const schema = e.requestedSchema ?? { properties: {} };
+  const props = Object.entries(schema.properties ?? {});
+  const required = new Set(schema.required ?? []);
+  const fields = [];
+  const form = el("form", { class: "elicit-form", onsubmit: (ev) => (ev.preventDefault(), submitForm("accept")) });
+
+  for (const [key, p] of props) {
+    const isCustom = /_custom$/.test(key);
+    const field = el("div", { class: "e-field" + (isCustom ? " custom" : "") });
+    const label = p.title && !isCustom ? p.title : null;
+    if (label) field.append(el("div", { class: "e-title", text: label }));
+    if (p.description && !isCustom) field.append(el("div", { class: "e-q", text: p.description }));
+    const preview = el("pre", { class: "e-preview hidden" });
+
+    const choice = (opts, multi) => {
+      const list = el("div", { class: "e-options" });
+      for (const o of opts) {
+        const inputEl = el("input", { type: multi ? "checkbox" : "radio", name: key, value: o.const });
+        inputEl.onchange = () => {
+          const pv = o._meta?.[PREVIEW_KEY]?.preview;
+          preview.textContent = pv ?? "";
+          preview.classList.toggle("hidden", !pv || !inputEl.checked);
+        };
+        list.append(el("label", { class: "e-opt" }, inputEl, el("span", { class: "e-opt-text" }, el("b", { text: o.title ?? o.const }), o.description ? el("span", { text: o.description }) : null)));
+      }
+      return list;
+    };
+
+    if (p.type === "string" && (p.oneOf || p.enum)) {
+      const opts = p.oneOf ?? p.enum.map((v, i) => ({ const: v, title: p.enumNames?.[i] ?? v }));
+      field.append(choice(opts, false), preview);
+      fields.push({ key, get: () => form.querySelector(`input[name="${CSS.escape(key)}"]:checked`)?.value });
+    } else if (p.type === "array") {
+      const opts = p.items?.anyOf ?? p.items?.oneOf ?? (p.items?.enum ?? []).map((v) => ({ const: v, title: v }));
+      field.append(choice(opts, true), preview);
+      fields.push({ key, get: () => [...form.querySelectorAll(`input[name="${CSS.escape(key)}"]:checked`)].map((i) => i.value) });
+    } else if (p.type === "boolean") {
+      const cb = el("input", { type: "checkbox", checked: p.default === true });
+      field.append(el("label", { class: "e-opt" }, cb, el("span", { text: p.title ?? key })));
+      fields.push({ key, get: () => cb.checked });
+    } else if (p.type === "number" || p.type === "integer") {
+      const inp = el("input", { type: "number", placeholder: p.title ?? key, value: p.default ?? null });
+      field.append(inp);
+      fields.push({ key, get: () => (inp.value === "" ? undefined : Number(inp.value)) });
+    } else {
+      const inp = el("input", { type: "text", placeholder: isCustom ? p.description ?? "Other…" : p.title ?? key, value: p.default ?? null });
+      if (isCustom) field.append(el("span", { class: "e-other", text: "Other:" }));
+      field.append(inp);
+      fields.push({ key, get: () => (inp.value.trim() === "" ? undefined : inp.value) });
+    }
+    form.append(field);
+  }
+
+  const err = el("div", { class: "e-err hidden" });
+  const submitForm = (action) => {
+    if (action !== "accept") return rpc("elicitation.respond", { id: e.id, action });
+    const content = {};
+    for (const f of fields) {
+      const v = f.get();
+      if (v !== undefined && !(Array.isArray(v) && !v.length)) content[f.key] = v;
+    }
+    const missing = [...required].filter((k) => content[k] === undefined);
+    if (missing.length) {
+      err.textContent = `Please fill in: ${missing.join(", ")}`;
+      err.classList.remove("hidden");
+      return;
+    }
+    rpc("elicitation.respond", { id: e.id, action: "accept", content });
+  };
+  form.append(
+    err,
+    el(
+      "div",
+      { class: "p-actions" },
+      el("button", { class: "primary", type: "submit" }, "Submit"),
+      el("button", { type: "button", onclick: () => submitForm("decline"), title: "Skip these questions; Claude carries on" }, "Skip"),
+      el("button", { type: "button", onclick: () => submitForm("cancel"), title: "Cancel the question (stops the tool call)" }, "Cancel"),
+    ),
+  );
+
+  const card = el("div", { class: "permission elicit", "data-elicit": e.id }, el("div", { class: "p-title", text: `❓ ${e.message ?? "Claude has a question"}` }), form);
+  $("#transcript").append(card);
+  main.cursor = null;
+  scrollToBottom(true);
+  card.querySelector("input")?.focus();
+}
+
+function resolveElicitationCard(card, data) {
+  card.classList.add("resolved");
+  let text = data.action === "accept" ? "Answered" : data.action === "decline" ? "Skipped" : "Cancelled";
+  if (data.action === "accept" && data.content) {
+    const parts = Object.entries(data.content).map(([, v]) => (Array.isArray(v) ? v.join(", ") : String(v)));
+    if (parts.length) text = `You answered: ${parts.join(" · ")}`;
+  }
+  card.querySelector("form")?.replaceWith(el("div", { class: "note", text }));
 }
 
 // ---------------------------------------------------------------- composer
@@ -778,12 +1222,18 @@ function autosize() {
   input.style.height = Math.min(input.scrollHeight, 260) + "px";
 }
 
-async function send() {
+// Commands the app runs itself. Claude Code doesn't serve these to ACP
+// clients (/clear), or they need UI the agent can't draw (/btw, /model).
+const APP_COMMANDS = [
+  { name: "btw", description: "Ask a side question without adding it to the conversation", input: { hint: "<question>" }, app: true },
+  { name: "clear", description: "Start a fresh session in this folder, with the same model and mode", app: true },
+  { name: "model", description: "Switch the model for this session", input: { hint: "[model]" }, app: true },
+];
+
+/** Build the prompt blocks from the composer and clear it. */
+function takeComposer() {
   const s = state.open.get(state.active);
-  if (!s) return;
   const text = input.value;
-  if (!text.trim() && !state.attachments.length) return;
-  closePopup();
   const blocks = [];
   if (text.trim()) blocks.push({ type: "text", text });
   for (const a of state.attachments) blocks.push({ type: "image", mimeType: a.mimeType, data: a.data });
@@ -798,10 +1248,185 @@ async function send() {
   state.mentions.clear();
   renderAttachments();
   autosize();
+  return { text, blocks };
+}
+
+async function send() {
+  const s = state.open.get(state.active);
+  if (!s) return;
+  if (!input.value.trim() && !state.attachments.length) return;
+  closePopup();
+  const cmd = input.value.trim().match(/^\/(btw|clear|model)(?:\s+([\s\S]*))?$/);
+  if (cmd) {
+    const [, name, arg = ""] = cmd;
+    if (name === "model" && !arg.trim()) {
+      // No model named: offer the list.
+      input.value = "/model ";
+      input.setSelectionRange(7, 7);
+      return updatePopup();
+    }
+    if (name === "btw" && !arg.trim()) return appendNote("Usage: /btw <question>", true);
+    takeComposer();
+    if (name === "btw") return sideQuestion(arg.trim());
+    if (name === "clear") return clearSession();
+    if (name === "model") return setModel(arg.trim());
+  }
+  const { blocks } = takeComposer();
+  submit(blocks);
+}
+
+/**
+ * Send blocks as a prompt. While Claude is working the message is either
+ * steered into the running turn (Claude Code's `_session/steering`) or held
+ * in this window's queue and sent when the turn ends. Slash commands always
+ * queue: Claude Code runs them between turns.
+ */
+async function submit(blocks, { sessionId = state.active, forceQueue } = {}) {
+  const s = state.open.get(sessionId);
+  if (!s) return;
+  const isCommand = blocks[0]?.type === "text" && blocks[0].text.trimStart().startsWith("/");
+  if (s.meta.busy) {
+    const steer = !forceQueue && !isCommand && state.followUp === "steer" && state.canSteer;
+    if (!steer) {
+      s.queue.push(blocks);
+      renderQueue();
+      return;
+    }
+    try {
+      await rpc("session.steer", { sessionId, blocks });
+    } catch (err) {
+      appendNote(`Steer failed (${err.message}); queued instead.`, true);
+      s.queue.push(blocks);
+      renderQueue();
+    }
+    return;
+  }
   try {
-    await rpc("session.prompt", { sessionId: state.active, blocks });
+    s.meta.busy = true; // until the server's busy event; keeps a fast 2nd send queued
+    await rpc("session.prompt", { sessionId, blocks });
   } catch (err) {
+    s.meta.busy = false;
     appendNote(`Send failed: ${err.message}`, true);
+  }
+}
+
+/** The turn ended: send the next queued message. */
+function drainQueue(sessionId) {
+  const s = state.open.get(sessionId);
+  if (!s || s.meta.busy || !s.queue.length) return;
+  const next = s.queue.shift();
+  if (sessionId === state.active) renderQueue();
+  submit(next, { sessionId });
+}
+
+const blocksText = (blocks) =>
+  blocks.map((b) => (b.type === "text" ? b.text : b.type === "image" ? "[image]" : contentToText(b))).join(" ").trim();
+
+function renderQueue() {
+  const s = state.open.get(state.active);
+  const box = $("#queue");
+  box.textContent = "";
+  const q = s?.queue ?? [];
+  box.classList.toggle("hidden", !q.length);
+  if (!q.length) return;
+  box.append(el("div", { class: "q-head", text: `Queued — sent when Claude finishes (${q.length})` }));
+  q.forEach((blocks, i) => {
+    const isCommand = blocks[0]?.text?.trimStart().startsWith("/");
+    box.append(
+      el(
+        "div",
+        { class: "q-item" },
+        el("span", { class: "q-text", text: blocksText(blocks) }),
+        state.canSteer && !isCommand
+          ? el("button", { title: "Send now, into the running turn", onclick: () => (q.splice(i, 1), renderQueue(), submit(blocks, { forceQueue: false })) }, "Steer now")
+          : null,
+        el(
+          "button",
+          {
+            title: "Move back into the composer",
+            onclick: () => {
+              q.splice(i, 1);
+              renderQueue();
+              const t = blocks.find((b) => b.type === "text");
+              input.value = t?.text ?? "";
+              for (const b of blocks) if (b.type === "image") state.attachments.push({ mimeType: b.mimeType, data: b.data, url: `data:${b.mimeType};base64,${b.data}` });
+              renderAttachments();
+              autosize();
+              input.focus();
+            },
+          },
+          "Edit",
+        ),
+        el("button", { class: "icon-btn", title: "Remove", onclick: () => (q.splice(i, 1), renderQueue()) }, "✕"),
+      ),
+    );
+  });
+}
+
+// /clear: Claude Code doesn't serve it over ACP. Start a new session with the
+// same settings and switch to it; the old one stays in the sidebar.
+async function clearSession() {
+  const s = state.open.get(state.active);
+  if (!s) return;
+  try {
+    const snap = await rpc("session.new", { cwd: s.meta.cwd, like: state.active });
+    state.open.set(snap.sessionId, openState(snap));
+    activate(snap.sessionId);
+    appendNote("Context cleared: this is a new session with the same model and mode. The previous one is still in the sidebar.");
+    refreshSessions();
+  } catch (err) {
+    appendNote(`/clear failed: ${err.message}`, true);
+  }
+}
+
+// /model <name>: match against the model option's values and names.
+async function setModel(query) {
+  const s = state.open.get(state.active);
+  const opt = modelOption(s?.meta);
+  if (!opt) return appendNote("This agent publishes no model option.", true);
+  const q = query.toLowerCase();
+  const all = flatOptions(opt);
+  const hit = all.find((o) => o.value.toLowerCase() === q || o.name.toLowerCase() === q) ?? all.find((o) => `${o.value} ${o.name}`.toLowerCase().includes(q));
+  if (!hit) return appendNote(`No model matches “${query}”. Available: ${all.map((o) => o.name).join(", ")}`, true);
+  try {
+    await rpc("session.setConfig", { sessionId: state.active, configId: opt.id, value: hit.value });
+    appendNote(`Model set to ${hit.name}`);
+  } catch (err) {
+    appendNote(`Could not set the model: ${err.message}`, true);
+  }
+}
+
+// /btw: a side question answered in a throwaway fork of the session.
+const btwCards = new Map(); // btwId -> {card, md}
+async function sideQuestion(question) {
+  const md = el("div", { class: "md", text: "…" });
+  const card = el(
+    "div",
+    { class: "btw-card" },
+    el("div", { class: "btw-head" }, el("span", { class: "btw-q", text: `btw: ${question}` }), el("button", { class: "icon-btn", title: "Dismiss", onclick: () => card.remove() }, "✕")),
+    md,
+  );
+  $("#btw-stack").append(card);
+  try {
+    const { btwId } = await rpc("session.btw", { sessionId: state.active, question });
+    btwCards.set(btwId, { card, md });
+  } catch (err) {
+    md.textContent = `Failed: ${err.message}`;
+    card.classList.add("err");
+  }
+}
+function onBtw(data) {
+  const entry = btwCards.get(data.btwId);
+  if (!entry) return;
+  if (data.error) {
+    entry.md.textContent = `Failed: ${data.error}`;
+    entry.card.classList.add("err");
+  } else if (data.text) renderMarkdown(entry.md, data.text);
+  else if (!data.done) entry.md.textContent = "Thinking…";
+  if (data.done) {
+    entry.card.classList.add("done");
+    if (!data.text && !data.error) entry.md.textContent = "(no answer)";
+    btwCards.delete(data.btwId);
   }
 }
 
@@ -819,7 +1444,9 @@ input.addEventListener("keydown", (e) => {
       movePopup(e.key === "ArrowDown" ? 1 : -1);
       return;
     }
-    if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+    // Enter on a command typed out in full runs it instead of completing it.
+    const typedInFull = popup.kind === "command" && popup.items[popup.sel]?.key === input.value.trim();
+    if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && !typedInFull)) {
       if (popup.items.length) {
         e.preventDefault();
         acceptPopup();
@@ -887,6 +1514,9 @@ let fileReq = 0;
 function tokenAtCaret() {
   const pos = input.selectionStart;
   const before = input.value.slice(0, pos);
+  // "/model <query>": pick a model.
+  const model = before.match(/^\/model\s+(\S*)$/);
+  if (model) return { trigger: "model", query: model[1], start: 0, end: pos };
   const m = before.match(/(^|\s)([/@])([^\s]*)$/);
   if (!m) return null;
   const start = pos - m[3].length - 1;
@@ -895,13 +1525,29 @@ function tokenAtCaret() {
   return { trigger: m[2], query: m[3], start, end: pos };
 }
 
+/** The agent's commands plus the app's own; the app's win on a name clash. */
+function allCommands(s) {
+  const agent = (s.meta.commands ?? []).filter((c) => !APP_COMMANDS.some((a) => a.name === c.name));
+  return [...agent, ...APP_COMMANDS];
+}
+
 async function updatePopup() {
   const tok = tokenAtCaret();
   const s = state.open.get(state.active);
   if (!tok || !s) return closePopup();
-  if (tok.trigger === "/") {
+  if (tok.trigger === "model") {
+    const opt = modelOption(s.meta);
     const q = tok.query.toLowerCase();
-    const cmds = (s.meta.commands ?? [])
+    const models = opt ? flatOptions(opt).filter((o) => `${o.value} ${o.name}`.toLowerCase().includes(q)) : [];
+    showPopup(
+      "model",
+      tok,
+      models.map((o) => ({ value: "", key: o.name + (o.value === opt.currentValue ? "  ✓" : ""), desc: o.description ?? o.value, model: o.value })),
+      opt ? "No matching model" : "This agent publishes no model option",
+    );
+  } else if (tok.trigger === "/") {
+    const q = tok.query.toLowerCase();
+    const cmds = allCommands(s)
       .filter((c) => c.name.toLowerCase().includes(q))
       .sort((a, b) => Number(!a.name.toLowerCase().startsWith(q)) - Number(!b.name.toLowerCase().startsWith(q)) || a.name.localeCompare(b.name));
     showPopup(
@@ -910,7 +1556,8 @@ async function updatePopup() {
       cmds.map((c) => ({
         value: "/" + c.name + " ",
         key: "/" + c.name,
-        desc: (c.input?.hint ? `[${c.input.hint}] ` : "") + (c.description ?? ""),
+        desc: (c.input?.hint ? `[${c.input.hint}] ` : "") + (c.description ?? "") + (c.app ? "  · app" : ""),
+        reopen: c.name === "model",
       })),
       cmds.length ? null : (s.meta.commands ?? []).length ? "No matching commands" : "Commands load after the session starts…",
     );
@@ -925,12 +1572,13 @@ async function updatePopup() {
   }
 }
 
+const POPUP_TITLES = { command: "Commands & skills", file: "Files", model: "Models" };
 function showPopup(kind, tok, items, emptyText) {
   Object.assign(popup, { open: true, kind, items, sel: 0, range: tok });
   const box = $("#popup");
   box.classList.remove("hidden");
   box.textContent = "";
-  box.append(el("div", { class: "group", text: kind === "command" ? "Commands & skills" : "Files" }));
+  box.append(el("div", { class: "group", text: POPUP_TITLES[kind] }));
   if (!items.length) box.append(el("div", { class: "item", text: emptyText }));
   items.slice(0, 200).forEach((it, i) => {
     box.append(
@@ -960,6 +1608,18 @@ function movePopup(d) {
 function acceptPopup() {
   const it = popup.items[popup.sel];
   if (!it) return closePopup();
+  if (it.model) {
+    // Picking a model applies it at once.
+    const s = state.open.get(state.active);
+    const opt = modelOption(s?.meta);
+    input.value = "";
+    autosize();
+    closePopup();
+    rpc("session.setConfig", { sessionId: state.active, configId: opt.id, value: it.model })
+      .then(() => appendNote(`Model set to ${it.key.replace(/\s+✓$/, "")}`))
+      .catch((err) => appendNote(err.message, true));
+    return;
+  }
   const { start, end } = popup.range;
   input.value = input.value.slice(0, start) + it.value + input.value.slice(end);
   const caret = start + it.value.length;
@@ -968,6 +1628,7 @@ function acceptPopup() {
   closePopup();
   autosize();
   input.focus();
+  if (it.reopen) updatePopup();
 }
 function closePopup() {
   popup.open = false;
@@ -985,6 +1646,16 @@ $("#all-folders").onchange = (e) => {
   refreshSessions();
 };
 $("#folder-browse").onclick = () => browseFolder();
+$("#follow-up").value = state.followUp;
+$("#follow-up").onchange = (e) => {
+  state.followUp = e.target.value;
+  localStorage.setItem("followUp", state.followUp);
+  renderBusy();
+};
+$("#compact-btn").onclick = () => submit([{ type: "text", text: "/compact" }]);
+$("#limits").onclick = () => submit([{ type: "text", text: "/usage" }]);
+$("#mcp-btn").onclick = () => submit([{ type: "text", text: "/mcp" }]);
+$("#loop-stop").onclick = stopLoop;
 $("#folder-open-typed").onclick = () => $("#folder-input").value.trim() && setFolder($("#folder-input").value.trim());
 $("#folder-input").addEventListener("keydown", (e) => {
   if (e.key === "Enter") $("#folder-open-typed").click();
