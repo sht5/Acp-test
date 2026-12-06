@@ -1,0 +1,24 @@
+{
+  "name": "claude-acp-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "POC: Electron app with a Node server that drives local Claude Code over the Agent Client Protocol (ACP)",
+  "type": "module",
+  "main": "electron/main.js",
+  "scripts": {
+    "start": "electron .",
+    "server": "node server/standalone.js",
+    "smoke": "node scripts/smoke.mjs"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@agentclientprotocol/claude-agent-acp": "^0.115.0",
+    "@agentclientprotocol/sdk": "^2.12.1",
+    "dompurify": "^3.5.1",
+    "marked": "^15.0.12",
+    "ws": "^8.23.1"
+  },
+  "devDependencies": {
+    "electron": "^45.6.1"
+  }
+}

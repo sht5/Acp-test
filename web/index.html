@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:* ws://localhost:*"
+    />
+    <title>Claude ACP Desktop</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div id="app">
+      <aside id="sidebar">
+        <div class="brand">
+          <span class="logo">✳</span>
+          <span>Claude ACP</span>
+          <span id="agent-status" class="status-dot" title="Connecting…"></span>
+        </div>
+
+        <button id="folder-button" class="folder-button" title="Change folder">
+          <span class="folder-icon">📁</span>
+          <span class="folder-text">
+            <span id="folder-name" class="folder-name">Choose a folder…</span>
+            <span id="folder-path" class="folder-path"></span>
+          </span>
+          <span class="chev">▾</span>
+        </button>
+
+        <button id="new-session" class="primary wide" disabled>＋ New session</button>
+
+        <div class="section-head">
+          <span>Sessions</span>
+          <label class="toggle" title="Show sessions from every folder">
+            <input type="checkbox" id="all-folders" /> all folders
+          </label>
+          <button id="refresh-sessions" class="icon-btn" title="Refresh">↻</button>
+        </div>
+        <input id="session-filter" class="filter" placeholder="Filter sessions…" />
+        <ul id="session-list" class="session-list"></ul>
+      </aside>
+
+      <main id="main">
+        <header id="session-header" class="hidden">
+          <div class="title-block">
+            <div id="session-title" class="session-title">New session</div>
+            <div id="session-cwd" class="session-cwd"></div>
+          </div>
+          <div class="controls">
+            <select id="mode-select" title="Permission mode"></select>
+            <span id="config-selects"></span>
+            <span id="usage" class="usage"></span>
+          </div>
+        </header>
+
+        <div id="banner" class="banner hidden"></div>
+
+        <section id="empty" class="empty">
+          <div class="empty-inner">
+            <div class="big-logo">✳</div>
+            <h1>Claude Code, over ACP</h1>
+            <p>Pick a folder, then start a new session or open an existing one from the sidebar.</p>
+            <div id="empty-suggestions" class="suggestion-grid"></div>
+          </div>
+        </section>
+
+        <section id="transcript" class="transcript hidden"></section>
+
+        <footer id="composer" class="composer hidden">
+          <div id="popup" class="popup hidden"></div>
+          <div id="attachments" class="attachments"></div>
+          <div class="composer-box">
+            <textarea
+              id="input"
+              rows="1"
+              placeholder="Message Claude…  ( / for commands & skills, @ for files, paste images )"
+            ></textarea>
+            <div class="composer-actions">
+              <button id="stop" class="danger hidden" title="Stop (Esc)">■ Stop</button>
+              <button id="send" class="primary" title="Send (Enter)">Send</button>
+            </div>
+          </div>
+          <div class="hint">
+            <span>Enter to send · Shift+Enter for newline · Esc to stop</span>
+            <span id="busy-indicator" class="busy hidden"><span class="spinner"></span> Claude is working…</span>
+          </div>
+        </footer>
+      </main>
+    </div>
+
+    <!-- Folder picker -->
+    <div id="folder-modal" class="modal hidden" role="dialog" aria-modal="true">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h2>Choose a folder</h2>
+          <button class="icon-btn" data-close>✕</button>
+        </div>
+        <div class="path-row">
+          <input id="folder-input" placeholder="/path/to/project  or  ~/code/app" />
+          <button id="folder-open-typed" class="primary">Open</button>
+          <button id="folder-browse">Browse…</button>
+        </div>
+        <div id="folder-browser" class="browser hidden"></div>
+        <div id="folder-suggestions" class="folder-suggestions"></div>
+      </div>
+    </div>
+
+    <script src="/vendor/marked.js"></script>
+    <script src="/vendor/purify.js"></script>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
